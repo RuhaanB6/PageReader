@@ -1,163 +1,107 @@
 # PageReader
 
-An Android camera app that talks a blind user into framing a printed page, then captures it,
-flattens it, reads the text off it, and reads it aloud.
+PageReader is an Android prototype that helps blind and low-vision readers photograph printed pages and listen to them. It speaks short directions as you move the phone, takes a photo when the page is steady, and reads the text aloud.
 
-The user cannot see the viewfinder. So the app closes that loop with speech: it looks at every
-preview frame, works out what is wrong with the framing, and says one thing at a time — *"move
-left"*, *"move closer"*, *"hold still"* — until the page is square in view. Then it takes the shot.
+The project started with newspapers. Two things make them difficult to read with a phone. A reader who can't see the preview needs to know **which way to move** when part of the page is missing. Once the page is in view, reading straight across the image can **mix two different articles**. PageReader tackles both problems on the device.
 
-> **Status.** The framing loop is built and working. Capture, dewarp, OCR and the reading UI are
-> designed and validated but **not yet implemented** — see [Roadmap](#roadmap). Each section below
-> marks which side of that line it falls on.
+**Status** — Framing, capture, perspective correction, English OCR, reading order, and playback are implemented. Testing so far includes recorded device sessions and informal trials. There has been no formal accessibility study.
 
----
+## Using PageReader
 
-## Design principles
+1. **Frame the page.** Point the rear camera at the document. Listen for one instruction at a time, such as “Move left,” “Move back,” or “Hold still.”
+2. **Take the photo.** Hold the phone steady for automatic capture, or press either volume key to take the shot yourself.
+3. **Listen and navigate.** During playback, volume up goes to the previous text block and volume down advances to the next. Tap a region to jump to it, or navigate the accessible regions with TalkBack.
+4. **Retry if needed.** If the app asks for a retake, press volume up. If it can't find the page edges in the still photo, it announces that it will try reading the whole image.
 
-These are constraints, not preferences. They shape every decision in the codebase.
+## Build and run
 
-**Speech is the product.** The on-screen overlay exists for sighted developers. Every signal drawn
-on screen must also exist as a spoken cue; no feedback is ever visual-only.
+Use Android Studio with the Android SDK 36.1 platform, the included Gradle wrapper, and an ARM Android device running Android 8.0 (API 26) or later. The build targets `arm64-v8a` and `armeabi-v7a`. Use a physical phone to test camera guidance, motion, and speech.
 
-**One instruction at a time, spoken on change.** Early versions narrated constantly and were
-exhausting to use. `GuidancePolicy` now holds a single active instruction, applies dwell before
-speaking and hysteresis before releasing, and re-asserts only after a long silence.
+From the repository root, download the English OCR data before building. The script requires Bash and curl.
 
-**No control requires precise aiming.** Volume keys, full-screen taps, and shake. A user who cannot
-see the screen cannot hit a button.
+```bash
+bash tools/fetch-tessdata.sh
+```
 
-**No stage fails silently.** Every failure has a spoken message and, where possible, a recovery.
-A page that reads imperfectly is worth more than an error.
+**Choose a detector before installing.**
 
-**No Google Mobile Services.** The target device is a Huawei phone without GMS. That rules out
-ML Kit, Play Services, Firebase, and Play Feature Delivery — and it is why the vision and OCR
-stacks below are the ones they are.
+- **Color detector** — Works with the public checkout. If the neural model is missing or fails to load, the app automatically uses OpenCV's color-based detector.
+- **YOLOv8n detector** — The custom page weights are excluded from Git. If you have the single-class, 256 × 256 ONNX export, place it at `app/src/main/assets/models/yolov8n_det_256.onnx` before building. A stock YOLOv8n model does not reproduce the results below.
 
----
+With a phone connected and USB debugging enabled, run the following commands.
+
+```bash
+./gradlew :app:assembleDebug
+./gradlew :app:installDebug
+```
+
+Open PageReader, grant camera access, and make sure an English text-to-speech voice is installed. For offline playback, choose a voice that works without a network connection. Check Logcat for `detector: YOLO` or `detector: colour fallback` to confirm which detector loaded.
 
 ## How it works
 
-### Framing loop — *built*
+| Stage | Implementation |
+| --- | --- |
+| Find the page | CameraX supplies preview frames. OpenCV DNN runs the ONNX model to locate the page. Color segmentation then refines the rectangular prediction into page corners when the geometry is reliable. |
+| Guide the camera | The guidance policy uses page position, clipped edges, and phone motion to choose one spoken instruction. It waits for a problem to persist before speaking so small movements don't trigger a stream of corrections. |
+| Flatten the photo | The app detects corners again on the full-resolution still because the preview and still can have different crops. A four-point perspective transform produces a front-facing view. |
+| Recognize text | Tesseract4Android runs English OCR locally. The app parses hOCR output into positioned text blocks and uses recognition confidence to decide when to suggest a retake. |
+| Reconstruct reading order | Wide blocks such as headlines divide the page into horizontal bands. Within a band, the app groups overlapping blocks into columns and reads each column from top to bottom before moving right. |
+| Play and navigate | The Kotlin player sends text to Android's speech engine. Jetpack Compose maps the text blocks back onto the page for touch and TalkBack navigation. |
 
-```
-CameraX ImageAnalysis
-    │  YUV_420_888 → I420 → BGR Mat, rotated upright
-    ▼
-PageDetector                      detect/
-    │  YOLOv8n via OpenCV cv::dnn, corners refined by CIELAB colour
-    ▼
-PageObservation                   quad · coverage · clipped edges · tilt · confidence
-    │
-    ▼
-GuidancePolicy                    guidance/
-    │  dwell + hysteresis + priority ordering
-    ▼
-one Instruction  ──►  TtsManager  ──►  "Move left"
-```
+Captured page images, OCR results, and reading positions are stored in app-private storage. Debug builds also include a session recorder for inspecting framing decisions. Use non-sensitive documents when sharing recordings or debug output.
 
-**Finding the page.** The original detector used Canny plus contours. It could not see a white
-sheet on a light desk, because there is no luminance gradient at that border — a ceiling, not a
-tuning problem. Two things replaced it:
+## Training the page detector
 
-- **`ColorPageDetector`** scores *paperness* in CIELAB as `L − 2.0 × chroma`: paper is bright **and**
-  colourless. Otsu splits the result. This separates page from background when brightness alone
-  cannot.
-- **`YoloPageDetector`** runs a YOLOv8n detector through OpenCV's `cv::dnn` — **112 ms p50 / 136 ms
-  p95 at 256 px** on the target device, with no ONNX Runtime dependency. The box supplies coverage,
-  centring and clipping; colour refinement runs *inside* the box to recover true corners for the
-  dewarp.
+I built a separate [capture app](collector/) to collect video frames under different lighting conditions, on different surfaces, and with the page partly outside the frame. Those partial views matter because they're often the point at which a reader needs guidance most.
 
-The architecture is **box-first** for a reason: everything guidance needs comes from the bounding
-box. A precise quad is only required at the moment of capture.
+The [annotation tools](tools/) include FastSAM proposals, a browser-based box editor, and contact sheets for review. I reviewed the annotations manually. The training target was the visible portion of the page, including boxes that touch the image border.
 
-**Deciding what to say.** `PageObservation.clipped` is a `Set<Side>` — a topological fact that
-survives zero contrast, where the old per-side Hough line positions did not. `GuidancePolicy` uses
-separate trigger and release thresholds so an instruction cannot oscillate at the boundary, and
-emits `capture = true` exactly once per steady-hold episode.
+I fine-tuned a pretrained YOLOv8n detector for one class (`page`) over 150 epochs at 256 × 256 resolution. The dataset contained 725 frames split into 508 training, 145 validation, and 72 test frames.
 
-### Reading pipeline — *planned*
+### Internal evaluation
 
-```
-ImageCapture ──► StillCapture ──► PageDewarper ──► TesseractOcr ──► PagePlayer
-   full-res         upright S      warpPerspective     hOCR          speaks it
-                                    → flat page G    → TextBlocks
-```
+| Measurement | Result |
+| --- | ---: |
+| Final-epoch validation mAP@0.50 | 97.14% |
+| Final-epoch validation mAP@0.50–0.95 | 87.07% |
+| Test frames with a matching box among all predictions | 69/69 |
+| Test frames where the highest-scoring ONNX box matched | 64/69 |
+| Partially visible pages where the highest-scoring box matched | 39/44 |
+| Empty frames with a false detection | 0/3 |
 
-**Dewarp.** Corners are **re-detected on the still**, never scaled up from the preview: the two
-streams have different crops, are captured at different moments, and the hand moves between them.
-A 4-point homography flattens the page, clamped to 3000 px and *upscaled to at least 2000 px* —
-measurement showed Tesseract degrades sharply below that.
+A match requires at least 0.50 intersection over union (IoU) with the annotated box. Both detector checks used a confidence threshold of 0.25.
 
-**OCR and layout in one pass.** Tesseract 5 via
-[Tesseract4Android](https://github.com/adaptech-cz/Tesseract4Android). `getHOCRText()` returns not
-just text and per-word confidence but **block types** — `ocr_header`, `ocr_caption`, `ocr_photo`,
-`ocr_textfloat` — so headings, captions, figures and sidebars all come from the same call. One
-dependency covers what the Python prototype needed two models for.
+**Why two scores?** The [checkpoint evaluator](tools/eval-model.py) looks for a matching box anywhere among the predictions. The app starts with the highest-scoring box. In a desktop OpenCV replay of the exported model, five partial-page frames had a matching box ranked below another prediction. In one frame, the detector ranked the carpet above the sheet of paper. This is a useful failure case for improving how the app chooses between candidates.
 
-**Reading it out.** The app lands on a player and starts reading: volume keys skip paragraphs, a tap
-plays or pauses, a shake stops. One swipe away is explore-by-touch — the flattened page with
-coloured regions, where dragging a finger announces each region and a double-tap reads it. With
-TalkBack on, the same regions are exposed as accessibility nodes so TalkBack's own gestures work
-natively; with it off, the app's controls cover the same ground.
+**Limits of the results.** The split was randomized by frame, so similar frames from a recording can appear in both training and evaluation. Only three test frames were empty, and some annotations need another review. These numbers measure box localization on this dataset. They don't establish OCR accuracy, successful capture rates, or how well people can use the app independently. The weights and evaluation images are outside this repository.
 
-**Closing the loop.** OCR failure feeds back into guidance. If an edge was clipped at capture, or
-mean confidence comes back low, the app says *why* and offers a retake — rather than reading
-half a page and leaving the user to wonder.
-
----
-
-## Project layout
-
-```
-app/                          the accessibility app
-  detect/       PageObservation · PageDetector · ColorPageDetector
-                MaskToQuad · YoloDnnEngine · YoloPageDetector
-  guidance/     Instruction · GuidancePolicy · ShakeDetector
-  camera/       CameraManager — CameraX binding, YUV→BGR
-  audio/        TtsManager
-  telemetry/    SessionRecorder — debug builds only
-
-collector/                    a SEPARATE app for shooting training data
-                              silent and phase-gated by design, so it never
-                              ships inside the accessibility APK
-
-tools/                        collect → verify → auto-label → gap-fill →
-                              prune → split → train → export
-```
-
-## Building
+## Tests and development
 
 ```bash
-export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-./gradlew assembleDebug        # build
-./gradlew test                 # JVM unit tests
-./gradlew connectedAndroidTest # instrumented — physical device only
-./gradlew installDebug
+# Local JVM tests
+./gradlew :app:testDebugUnitTest
+
+# Instrumented tests with an attached ARM device
+./gradlew :app:connectedDebugAndroidTest
 ```
 
-**The app does not run on an emulator.** `abiFilters` is `arm64-v8a` + `armeabi-v7a` on purpose:
-OpenCV ships full natives per ABI and the x86 slices added ~105 MB. Test on hardware.
+The [unit tests](app/src/test/java/com/pagereader/android/) cover guidance, capture quality, reading order, block labels, page coordinates, sentence splitting, and playback. The [collector](collector/) is a separate Android application and is excluded from the reader APK.
 
-Two rules worth knowing before touching the frame path: always `release()` every OpenCV `Mat` and
-`close()` every `ImageProxy` — per-frame leaks kill the app in seconds — and detector constants are
-empirically tuned against real frames, so never "clean up" one without re-testing on a device.
+| Path | Purpose |
+| --- | --- |
+| [Android source](app/src/main/java/com/pagereader/android/) | Camera, detection, guidance, capture, OCR, playback, and UI |
+| [Dataset preparation](tools/prepare-dataset.py) | Build YOLO image and label splits |
+| [Label editor](tools/label-server.py) | Draw and correct bounding boxes in a local browser |
+| [Session analysis](tools/analyse-session.py) | Inspect recorded camera guidance sessions |
+| [Known issues](docs/known-issues.md) | Implementation notes and outstanding defects |
 
-## Roadmap
+## Next steps
 
-| | Milestone | Status |
-|---|---|---|
-| M0–M2 | Detector runtime gate, colour + neural detectors, guidance policy | **built** |
-| — | Training-data collection across surfaces, documents and lighting | in progress |
-| M3 | Still capture, manual shutter | planned |
-| M4 | Perspective dewarp | planned |
-| M5 | Tesseract OCR with hOCR layout | planned |
-| M6 | Reading order and block labelling | planned |
-| M7 | Reading UI: player, explore-by-touch, persistence | planned |
+- Separate entire recording sessions across training and evaluation, and collect more empty backgrounds.
+- Review partial-page labels and compare candidate selection strategies on the same frames.
+- Measure transcription errors and column order against manually transcribed newspapers.
+- Evaluate framing and reading with blind and low-vision participants under an appropriate study protocol.
 
-Deferred: table detection · Hindi · multi-page capture · curved-page dewarp · handwriting · maths.
+## Background
 
-## Acknowledgements
-
-Ports and extends a Python prototype (DocLayout-YOLO + EasyOCR + a click-to-speak inspector) that
-established the region-based reading model this app is built around.
+I developed PageReader as part of an assistive technology research project with Dr. Pranjal Protim Borah at the InterACT Lab, School of Design, IIT Jodhpur. The earlier [Python prototype](https://github.com/RuhaanB6/computer-vision-aid) used DocLayout-YOLO and EasyOCR to let a reader select and hear individual regions. This repository contains the Android implementation.
